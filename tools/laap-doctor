@@ -1,0 +1,215 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""laap-doctor：给本机这套 LAAP 客户端做一次体检。
+
+用法：
+  laap-doctor           # 全部检查
+  laap-doctor --json    # 机器可读
+只读，不改任何状态；唯一的外部请求是一条 models 列表 GET。
+"""
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+
+BASE = os.path.expanduser("~/Library/Application Support/laap-agent")
+APP = "/Applications/LAAP.app"
+PORT = 11546
+HOME_URL = "http://127.0.0.1:%d" % PORT
+
+OK, WARN, BAD = "ok", "warn", "bad"
+rows = []
+
+
+def add(state, name, detail):
+    rows.append({"state": state, "name": name, "detail": detail})
+
+
+def sh(cmd, timeout=10):
+    try:
+        p = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, (p.stdout or "").strip(), (p.stderr or "").strip()
+    except subprocess.TimeoutExpired:
+        return 124, "", "timeout"
+    except Exception as e:  # pragma: no cover
+        return 1, "", str(e)
+
+
+def get(path, timeout=6):
+    try:
+        with urllib.request.urlopen(HOME_URL + path, timeout=timeout) as r:
+            return json.loads(r.read().decode("utf-8"))
+    except Exception as e:
+        return {"__error": str(e)}
+
+
+def human(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return "%.0f%s" % (n, unit) if unit == "B" else "%.1f%s" % (n, unit)
+        n /= 1024.0
+
+
+def check_process():
+    rc, out, _ = sh('pgrep -f "MacOS/LAAP$"')
+    if rc == 0 and out:
+        add(OK, "进程", "LAAP 在跑（pid %s）" % out.split()[0])
+    else:
+        add(BAD, "进程", "没在跑：open -a %s" % APP)
+    rc, out, _ = sh("ls -d '%s'" % APP)
+    add(OK if rc == 0 else BAD, "应用包", APP if rc == 0 else "找不到 %s" % APP)
+
+
+def check_health():
+    d = get("/health")
+    if "__error" in d:
+        add(BAD, "健康接口", "连不上 %s/health：%s" % (HOME_URL, d["__error"]))
+        return None
+    add(OK, "健康接口", "version %s · agent %s" % (d.get("version"), str(d.get("agent_id"))[:12]))
+    sd = d.get("state_dir") or ""
+    if sd and not os.path.isdir(sd):
+        add(WARN, "状态目录", "接口报的 %s 不存在" % sd)
+    return d
+
+
+def check_model():
+    st = os.path.join(BASE, "state", "state.json")
+    cfg = {}
+    if os.path.exists(st):
+        try:
+            d = json.load(open(st))
+            cfg = (d.get("config") or {})
+        except Exception:
+            pass
+    llm = cfg.get("llm") or {}
+    model = llm.get("model") or "(未设置)"
+    prov = cfg.get("provider") or "(未设置)"
+    tout = llm.get("timeout")
+    add(OK if llm.get("model") else WARN, "对话模型", "%s · %s · 超时 %s 秒" % (prov, model, tout or "默认"))
+
+    env = os.path.join(BASE, ".env")
+    if os.path.exists(env):
+        txt = open(env, encoding="utf-8", errors="ignore").read()
+        m = re.search(r"^LAAP_MODEL=(.+)$", txt, re.M)
+        env_model = m.group(1).strip() if m else "(无)"
+        if m and llm.get("model") and env_model != llm["model"]:
+            add(WARN, ".env 与运行态不一致", "文件里 %s，实际在跑 %s（重启会以实际状态为准）" % (env_model, llm["model"]))
+        elif m:
+            add(OK, ".env", "LAAP_MODEL=%s" % env_model)
+
+    cred = os.path.join(BASE, "credentials.json")
+    key = ""
+    if os.path.exists(cred):
+        try:
+            key = (json.load(open(cred)) or {}).get("api_key", "")
+        except Exception:
+            pass
+    add(OK if key else BAD, "密钥", "已保存（%d 位）" % len(key) if key else "credentials.json 里没有 api_key")
+
+    if key:
+        base = (cfg.get("llm") or {}).get("base_url") or "https://api.deepseek.com"
+        try:
+            req = urllib.request.Request(base.rstrip("/") + "/v1/models",
+                                         headers={"Authorization": "Bearer " + key})
+            t0 = time.time()
+            with urllib.request.urlopen(req, timeout=15) as r:
+                ids = [x["id"] for x in json.loads(r.read().decode("utf-8")).get("data", [])]
+            el = round(time.time() - t0, 1)
+            cur_ok = model in ids
+            add(OK if cur_ok else WARN, "模型可用性",
+                ("在线 %ss，可调：%s" % (el, ", ".join(ids))) +
+                ("" if cur_ok else "；当前 %s 不在清单里" % model))
+        except Exception as e:
+            add(BAD, "模型可用性", "调不通 %s：%s" % (base, e))
+
+
+def check_vision():
+    exe = shutil.which("ollama") or "/usr/local/bin/ollama"
+    rc, out, _ = sh("'%s' list" % exe, timeout=15)
+    if rc != 0:
+        add(BAD, "本机视觉", "ollama 不可用（没装或没启动）")
+        return
+    names = [l.split()[0] for l in out.splitlines()[1:] if l.strip()]
+    vl = [n for n in names if "vl" in n.lower()]
+    add(OK if vl else WARN, "本机视觉", ("视觉模型：%s" % ", ".join(vl)) if vl else "有 ollama，但没有带 vl 的模型")
+    see = os.path.join(BASE, "bin", "laap_see")
+    add(OK if os.path.exists(see) else WARN, "laap_see", see if os.path.exists(see) else "缺少 laap_see")
+
+
+def check_eye():
+    for name, bid in (("LAAPEye", "app.laap.eye"),):
+        p = os.path.join(BASE, "bin", name + ".app")
+        add(OK if os.path.isdir(p) else BAD, "抓帧程序", p if os.path.isdir(p) else "缺少 " + p)
+    rc, out, _ = sh("pgrep -f 'LAAPEye.*laap-live-' | wc -l")
+    n = int(out.strip() or 0) if rc == 0 else 0
+    if n:
+        add(WARN, "残留抓帧进程", "%d 个还在跑（摄像头会一直亮）：pkill -f 'LAAPEye.*laap-live-'" % n)
+    else:
+        add(OK, "残留抓帧进程", "0 个")
+
+
+def check_state():
+    sd = os.path.join(BASE, "state")
+    if not os.path.isdir(sd):
+        add(BAD, "状态目录", "缺少 " + sd)
+        return
+    total = 0
+    for root, _dirs, files in os.walk(sd):
+        for f in files:
+            try:
+                total += os.path.getsize(os.path.join(root, f))
+            except OSError:
+                pass
+    add(OK, "状态体积", "%s（备份：%s）" % (human(total), sd))
+    big = os.path.join(sd, "state.json")
+    if os.path.exists(big):
+        add(OK if os.path.getsize(big) < 80 * 1024 * 1024 else WARN, "state.json", human(os.path.getsize(big)))
+
+
+def check_log():
+    log = os.path.join(BASE, "laap-app.log")
+    if not os.path.exists(log):
+        add(WARN, "日志", "没有 laap-app.log")
+        return
+    rc, out, _ = sh("tail -n 400 '%s' | grep -iE 'error|traceback|exception|failed' | tail -n 3" % log)
+    lines = [l for l in out.splitlines() if l.strip()]
+    if lines:
+        add(WARN, "日志异常", "最近 400 行有 %s" % " / ".join(l.strip()[:90] for l in lines[-2:]))
+    else:
+        add(OK, "日志", "最近 400 行没 ERROR/Traceback（文件 %s）" % human(os.path.getsize(log)))
+
+
+def check_port():
+    rc, out, _ = sh("lsof -nP -iTCP:%d -sTCP:LISTEN | tail -n +2 | awk '{print $1, $2}' | head -1" % PORT)
+    add(OK if out else BAD, "端口 %d" % PORT, out if out else "没有进程监听")
+
+
+CHECKS = [check_process, check_port, check_health, check_model, check_vision, check_eye, check_state, check_log]
+ICON = {OK: "\033[32m✓\033[0m", WARN: "\033[33m!\033[0m", BAD: "\033[31m✗\033[0m"}
+
+
+def main():
+    for fn in CHECKS:
+        try:
+            fn()
+        except Exception as e:
+            add(WARN, fn.__name__, "检查本身出错：%s" % e)
+    if "--json" in sys.argv:
+        print(json.dumps(rows, ensure_ascii=False, indent=1))
+        return 0 if not any(r["state"] == BAD for r in rows) else 1
+    print("\nLAAP 体检 · %s\n" % time.strftime("%Y-%m-%d %H:%M:%S"))
+    width = max(len(r["name"]) for r in rows)
+    for r in rows:
+        print(" %s %-*s  %s" % (ICON[r["state"]], width, r["name"], r["detail"]))
+    bad = sum(1 for r in rows if r["state"] == BAD)
+    warn = sum(1 for r in rows if r["state"] == WARN)
+    print("\n %d 项通过 · %d 项注意 · %d 项失败\n" % (len(rows) - bad - warn, warn, bad))
+    return 0 if not bad else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
